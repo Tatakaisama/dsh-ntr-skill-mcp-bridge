@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,10 +24,12 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   const ctx = new Context()
   const agents = ['a', 'b'].map(id => ({ session: { header: { id, cwd: dir } } }))
   const clients = []
+  const fixtures = []
   t.after(async () => {
+    await Promise.all(fixtures.map(bridge => bridge.shutdown()))
     for (const c of clients) await c.close()
     await ctx.fiber.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
   })
   ctx.provide('agents', { list: () => agents })
   ctx.provide('skills', { registerProvider() {} })
@@ -59,6 +61,8 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   await addSkill('global', 'GLOBAL')
   await addSkill('project', 'PROJECT')
   const original = peers.AgentBridge.prototype.mcpServersForSession
+  const originalMenu = peers.SkillsService.prototype.agentSkills
+  const originalSpawn = peers.AgentBridge.prototype.spawnAndConnect
   const fiber = ctx.plugin(plugin)
   await fiber.await()
   assert.notEqual(peers.AgentBridge.prototype.mcpServersForSession, original)
@@ -131,8 +135,63 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   delete def.skillsMcpEnabled
   await addSkill('project', 'HIDDEN', false)
   assert.equal((await read(cb)).isError, true)
+
+  const folder = join(dir, '.agents', 'skills', 'pasted-folder')
+  const manifest = join(folder, 'SKILL.md')
+  mkdirSync(folder, { recursive: true })
+  copyFileSync(new URL('fixtures/SKILL.md', import.meta.url), manifest)
+  const target = { scope: 'project', root: dir, source: 'agents', names: ['pasted-skill'] }
+  const toggle = async enabled => assert.equal((await m.toggleSkills({ ...target, enabled })).error, undefined)
+  const service = new peers.SkillsService({ defOf: () => ({ id: 'agy', command: 'agy', args: ['acp'] }), workspaceRoot: () => dir })
+  const menu = async id => (await service.agentSkills(id, 'agy')).skills.map(row => row.name)
+  assert.ok((await menu('a')).includes('pasted-skill'))
+  await toggle(false)
+  assert.equal((await menu('a')).includes('pasted-skill'), false)
+  assert.doesNotMatch((await call(ca, 'skills_list')).content[0].text, /pasted-skill/)
+  await m.setTemp({ sessionId: 'b', onSkills: ['pasted-skill'] })
+  assert.ok((await menu('b')).includes('pasted-skill'))
+  assert.equal((await menu('a')).includes('pasted-skill'), false)
+  assert.match((await call(cb, 'skills_list')).content[0].text, /pasted-skill/)
+  await m.setTemp({ sessionId: 'b', onSkills: [] })
+
+  const fixture = async (program, scope = 'chat') => {
+    const definition = { id: program, command: process.execPath, cwd: dir, allowedCwdRoots: [dir],
+      args: [fileURLToPath(new URL(`fixtures/${program}`, import.meta.url))], env: { CODEX_CONFIG: '{}' } }
+    const bridge = new peers.AgentBridge(definition, { broadcast() {} }, 100, () => {})
+    bridge.scope = { kind: scope, dshSessionId: 'a' }
+    fixtures.push(bridge)
+    await bridge.ensureReady(dir)
+    assert.equal(bridge.def, definition)
+    assert.equal(definition.env.CODEX_CONFIG, '{}')
+    return bridge
+  }
+  const inspect = async (bridge, method = 'session/new') => (await bridge.conn.agent.request(method, {
+    cwd: dir, mcpServers: [], ...(method === 'session/load' ? { sessionId: 'fixture' } : {}),
+  }))._meta
+  const codex = await fixture('codex-acp')
+  assert.deepEqual((await inspect(codex)).rules, [{ path: manifest, enabled: false }])
+  const opened = await codex.openSession(dir, [], { dshSessionId: 'a' })
+  const commands = ['$pasted-skill', '$other', 'pasted-skill', 'plan'].map(name => ({ name }))
+  codex.handleSessionUpdate({ sessionId: opened.acpSessionId, update: {
+    sessionUpdate: 'available_commands_update', availableCommands: commands,
+  } })
+  assert.deepEqual(opened.availableCommands, commands.slice(1))
+  assert.equal(commands.length, 4)
+  assert.equal((await inspect(await fixture('codex-acp', 'child'))).rules, undefined)
+  const claude = await fixture('claude-agent-acp')
+  for (const method of ['session/new', 'session/load']) {
+    assert.deepEqual((await inspect(claude, method)).settings, { skillOverrides: { 'pasted-skill': 'off' } })
+  }
+  await toggle(true)
+  assert.equal((await inspect(claude)).settings, undefined)
+  assert.equal((await inspect(await fixture('codex-acp'))).rules, undefined)
+  assert.ok((await menu('a')).includes('pasted-skill'))
+  await toggle(false)
   b.pendingPrompts.clear()
   assert.equal((await call(cb, 'skills_list')).isError, true)
   await fiber.dispose()
+  assert.equal((await inspect(claude)).settings, undefined)
+  assert.equal(peers.SkillsService.prototype.agentSkills, originalMenu)
+  assert.equal(peers.AgentBridge.prototype.spawnAndConnect, originalSpawn)
   assert.equal(peers.AgentBridge.prototype.mcpServersForSession, original)
 })

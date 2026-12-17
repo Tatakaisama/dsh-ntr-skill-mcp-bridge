@@ -1,7 +1,8 @@
 {
   "name": "dsh-ntr-skill-mcp-bridge",
-  "version": "0.1.0",
-  "description": "Forward session-scoped Awoodwhale skills and mounted MCP tools to NTR root chats.",
+  "version": "0.2.0",
+  "description": "Filter native workspace skills and forward session-scoped skills and MCP tools to NTR root chats.",
+  "repository": "github:Tatakaisama/dsh-ntr-skill-mcp-bridge",
   "type": "module",
   "main": "index.js",
   "keywords": [

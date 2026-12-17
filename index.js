@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { startBroker, serverName } from './broker.js'
 import { catalog } from './catalog.js'
+import { attachNative } from './native.js'
 
 export const name = 'dsh-ntr-skill-mcp-bridge'
 export const inject = ['agents', 'tools', 'skillMcpManager', 'acpSaveGate']
@@ -20,8 +21,10 @@ export async function loadPeers(base = import.meta.url) {
   const { AgentBridge } = await load(ntr, 'bridge/agent-bridge.js')
   const { BridgeRegistryService } = await load(ntr, 'bridge/bridge-registry-service.js')
   const { shouldIsolateScope } = await load(ntr, 'bridge/identity.js')
+  const { SkillsService } = await load(ntr, 'bridge/skills-service.js')
+  const { skillFlavorOf } = await load(ntr, 'impl/skills.js')
   const store = await load(manager, 'store.js')
-  return { AgentBridge, BridgeRegistryService, shouldIsolateScope, store }
+  return { AgentBridge, BridgeRegistryService, shouldIsolateScope, SkillsService, skillFlavorOf, store }
 }
 
 const installed = Symbol.for('dsh-ntr-skill-mcp-bridge.owner')
@@ -78,11 +81,14 @@ export function attach(ctx, peers, broker, config = {}) {
     return [...base, broker.issue(this, catalog(ctx, id, store, access))]
   }
 
+  const detachNative = config.nativeSkills !== false && config.skills !== false
+    ? attachNative(ctx, peers, def => enabled(def) && accessFor(def).skills, config) : undefined
   bridge[installed] = true
   bridge.mcpServersForSession = servers
   registry.bridgeFor = route
   return () => {
     disposed = true
+    detachNative?.()
     if (bridge.mcpServersForSession === servers) bridge.mcpServersForSession = originalServers
     if (registry.bridgeFor === route) registry.bridgeFor = originalRoute
     delete bridge[installed]
@@ -93,7 +99,7 @@ export async function apply(ctx, config = {}) {
   if (config.agents !== undefined && (!Array.isArray(config.agents) || config.agents.some(id => typeof id !== 'string'))) {
     throw new TypeError('agents must be a list of NTR agent IDs')
   }
-  for (const key of ['skills', 'mcp']) {
+  for (const key of ['skills', 'mcp', 'nativeSkills', 'agyBridgeOnly']) {
     if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new TypeError(`${key} must be boolean`)
   }
   const peers = await loadPeers()
