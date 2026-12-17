@@ -31,9 +31,9 @@ export async function startBroker() {
       clearTimeout(grant.timer)
       socket.setTimeout(0)
       grant.socket = socket
-      const server = new Server({ name: serverName, version: '0.2.0' }, {
+      const server = new Server({ name: serverName, version: '0.3.0' }, {
         capabilities: { tools: { listChanged: true } },
-        instructions: 'Use skills_list to discover DSH skills and skills_read to load a matching skill before working. Enabled DSH MCP tools are also listed here.',
+        instructions: 'Prefer native workspace skills when available. Use skills_list and skills_read for additional DSH skills. Enabled DSH MCP tools are also listed here.',
       })
       server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await grant.api.list() }))
       server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {

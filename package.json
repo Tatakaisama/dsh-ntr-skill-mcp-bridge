@@ -1,6 +1,6 @@
 {
   "name": "dsh-ntr-skill-mcp-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Filter native workspace skills and forward session-scoped skills and MCP tools to NTR root chats.",
   "repository": "github:Tatakaisama/dsh-ntr-skill-mcp-bridge",
   "type": "module",

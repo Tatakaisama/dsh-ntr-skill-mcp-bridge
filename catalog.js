@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 const skillTools = [
   {
     name: 'skills_list',
-    description: 'Discover enabled DSH skills for this conversation. Check before starting a task; use skills_read for matching instructions.',
+    description: 'Discover enabled DSH skills for this conversation. Prefer native skills when available; use skills_read for additional instructions.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {

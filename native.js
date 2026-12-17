@@ -1,4 +1,5 @@
 import { join, relative } from 'node:path'
+import { agyOverlay, isAgy } from './agy.js'
 
 // CLI startup settings last for a whole process. Never turn a composer-only
 // exception into a permanent grant (or denial) for the rest of that process.
@@ -65,7 +66,7 @@ export function claudeParams(params, denied) {
 
 export function agyLaunch(def) {
   const flag = '--include-default-customizations'
-  if (!/(?:^|[\\/])agy(?:\.exe|\.cmd)?$/i.test(def.command) || def.args?.[0] !== 'acp'
+  if (!isAgy(def)
     || def.args.some(arg => arg === flag || arg.startsWith(`${flag}=`))) return def
   return { ...def, args: [...def.args, `${flag}=false`] }
 }
@@ -81,6 +82,15 @@ export function attachNative(ctx, peers, active, config) {
   const originals = new WeakMap()
   const blockedCommands = new WeakMap()
   let disposed = false
+
+  function retainOverlay(conn, overlay) {
+    function release() {
+      connections.delete(release)
+      overlay.close()
+    }
+    connections.add(release)
+    void conn.closed.then(release, release)
+  }
 
   async function menu(id, agentId) {
     const result = await originalMenu.call(this, id, agentId)
@@ -127,15 +137,23 @@ export function attachNative(ctx, peers, active, config) {
     const def = originals.get(this.def) ?? this.def
     if (disposed || this.scope?.kind !== 'chat' || !id || !active(def)) return originalSpawn.call(this, epoch)
     const flavor = skillFlavorOf(def.command, def.args)
-    let launch = def
-    if (flavor === 'codex') {
+    const agy = isAgy(def)
+    let launch = def, overlay
+    if (flavor === 'codex' || agy) {
       const denied = await deniedSkills(ctx, store, id, this.wantedSpawnCwd || def.cwd)
       if (this.teardownEpoch !== epoch) return
       if (!disposed && active(def)) {
-        launch = codexLaunch(def, denied)
-        blockedCommands.set(this, new Set(denied.map(item => `$${item.name}`)))
+        if (agy) {
+          // Keep the old opt-in flag for compatibility; it is NOT the filter.
+          if (config.agyBridgeOnly) launch = agyLaunch(def)
+          overlay = agyOverlay(denied)
+          if (overlay) launch = { ...launch, args: [...launch.args, '--add-dir', overlay.root] }
+        } else {
+          launch = codexLaunch(def, denied)
+          blockedCommands.set(this, new Set(denied.map(item => `$${item.name}`)))
+        }
       }
-    } else if (config.agyBridgeOnly) launch = agyLaunch(def)
+    }
 
     // Keep the real bridge receiver for NTR's child/connection identity guards.
     // A replacement start must never inherit a stale start's temporary env.
@@ -143,10 +161,15 @@ export function attachNative(ctx, peers, active, config) {
     this.def = launch
     try {
       await originalSpawn.call(this, epoch)
-      if (!disposed && flavor === 'claude' && this.teardownEpoch === epoch && this.conn) {
-        hookClaude(this.conn, id, this)
+      if (!disposed && this.teardownEpoch === epoch && this.conn) {
+        if (flavor === 'claude') hookClaude(this.conn, id, this)
+        if (overlay) {
+          retainOverlay(this.conn, overlay)
+          overlay = undefined // Ownership transferred to this exact connection.
+        }
       }
     } finally {
+      overlay?.close()
       if (this.def === launch) this.def = def
     }
   }
