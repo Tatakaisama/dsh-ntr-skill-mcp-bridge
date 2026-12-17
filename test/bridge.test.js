@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Context } from '@deepseek-ai/cordis'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import Tools from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import * as plugin from '../index.js'
+
+test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → echo', { timeout: 25000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ntr-test-'))
+  process.env.DSH_HOME = join(dir, '.dsh')
+  process.env.USERPROFILE = dir
+  assert.equal(homedir(), dir, 'This integration fixture requires an isolated Windows user profile')
+  const manager = await import('@awoodwhale/dsh-skill-mcp-manager')
+  const peers = await plugin.loadPeers()
+  const ctx = new Context()
+  const agents = ['a', 'b'].map(id => ({ session: { header: { id, cwd: dir } } }))
+  const clients = []
+  t.after(async () => {
+    for (const c of clients) await c.close()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  ctx.provide('agents', { list: () => agents })
+  ctx.provide('skills', { registerProvider() {} })
+  ctx.provide('acpSaveGate', {})
+  ctx.provide('systemPrompt', { tools() {}, section() {}, getSectionOrder() { return 1 } })
+  await ctx.plugin(Tools).await()
+  ctx.get('tools').setRoot(new NativeToolRegistry())
+  for (const a of agents) a.ctx = createScope(ctx, a).ctx
+  await ctx.plugin(manager).await()
+  const m = ctx.get('skillMcpManager')
+  assert.ok(m)
+  assert.equal((await m.snapshot()).defaults.dshHome, process.env.DSH_HOME)
+  const saved = await m.saveServers({ scope: 'session', sessionId: 'a', mcpServers: [{
+    name: 'example', transport: 'stdio', command: process.execPath,
+    args: [fileURLToPath(new URL('echo.js', import.meta.url))], env: { MARKER: 'never-pass-through' },
+  }] })
+  assert.equal(saved.error, undefined)
+  const tool = 'mcp__example__echo'
+  for (let n = 0; n < 100 && !ctx.get('tools').get(tool, agents[0]); n++) await delay(50)
+  assert.ok(ctx.get('tools').get(tool, agents[0]), JSON.stringify(await m.mcpStatus()))
+  const addSkill = async (scope, content, modelInvocable = true) => {
+    const root = scope === 'global' ? process.env.DSH_HOME : join(dir, '.dsh-project')
+    mkdirSync(join(root, 'skills'), { recursive: true })
+    const target = { scope, root: dir, source: 'dsh' }
+    await m.saveSource({ ...target, dir: join(root, 'skills'), enabled: true })
+    const result = await m.saveSkill({ ...target, name: 'sample', description: 'test', content, modelInvocable })
+    assert.equal(result.error, undefined)
+  }
+  await addSkill('global', 'GLOBAL')
+  await addSkill('project', 'PROJECT')
+  const original = peers.AgentBridge.prototype.mcpServersForSession
+  const fiber = ctx.plugin(plugin)
+  await fiber.await()
+  assert.notEqual(peers.AgentBridge.prototype.mcpServersForSession, original)
+  const def = { id: 'codex', command: 'npx', cwd: dir, allowedCwdRoots: [dir], mcpServers: [{ name: 'private', transport: 'stdio', command: 'local' }] }
+  const registry = new peers.BridgeRegistryService({
+    defOf: () => def,
+    makeBridge(definition, ...args) {
+      const b = new peers.AgentBridge(definition, { broadcast() {} }, 100, () => {})
+      b.scope = args[5]
+      return b
+    },
+  })
+  const chat = id => registry.bridgeFor(def.id, { kind: 'chat', dshSessionId: id })
+  const a = chat('a'), b = chat('b')
+  assert.equal(a, chat('a'))
+  assert.notEqual(a, b)
+  assert.equal(a.def, def)
+  assert.equal(def.allowChatDelegate, undefined)
+  assert.equal(registry.bridgeFor(def.id, { kind: 'probe' }).mcpServersForSession().length, 1)
+  assert.equal(registry.bridgeFor(def.id, { kind: 'child', dshSessionId: 'a' }).mcpServersForSession().length, 1)
+  async function launch(bridge) {
+    const client = new Client({ name: 'test-agent', version: '1' })
+    clients.push(client)
+    const dshSessionId = bridge.scope.dshSessionId
+    bridge.conn = { agent: { async request(_method, { mcpServers }) {
+      assert.deepEqual(mcpServers.map(s => s.name), ['private', 'dsh-managed'])
+      assert.ok(!JSON.stringify(mcpServers).includes('never-pass-through'))
+      const { command, args, env } = mcpServers[1]
+      await client.connect(new StdioClientTransport({ command, args, env: Object.fromEntries(env.map(e => [e.name, e.value])) }))
+      return { sessionId: 'acp-' + dshSessionId }
+    } } }
+    const session = await bridge.openSession(dir, [], { dshSessionId })
+    bridge.pendingPrompts.set(session.sessionId, 1)
+    return client
+  }
+  const ca = await launch(a), cb = await launch(b)
+  const call = (client, name, args = {}) => client.callTool({ name, arguments: args })
+  const read = client => call(client, 'skills_read', { name: 'sample' })
+  assert.deepEqual((await ca.listTools()).tools.map(x => x.name), ['skills_list', 'skills_read', tool])
+  assert.equal((await cb.listTools()).tools.some(x => x.name === tool), false)
+  assert.equal((await call(cb, tool)).isError, true)
+  assert.equal((await call(ca, tool, { value: 'ok' })).content[0].text, 'heard:ok')
+  const restore = ctx.get('tools').guard(exec => exec.name === tool ? 'guard-test' : undefined)
+  const denied = await call(ca, tool, { value: 'no' })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /guard-test/)
+  restore()
+  assert.equal((await call(ca, 'shell')).isError, true)
+  assert.equal((await call(ca, 'skills_read', { name: '../outside' })).isError, true)
+  assert.match((await call(ca, 'skills_list')).content[0].text, /sample/)
+  assert.match((await read(ca)).content[0].text, /PROJECT/)
+  let changes = 0
+  ca.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes++ })
+  await m.setTemp({ sessionId: 'a', offSkills: ['sample'], offServers: ['example'] })
+  assert.equal((await read(ca)).isError, true)
+  assert.equal((await call(ca, tool)).isError, true)
+  assert.match((await read(cb)).content[0].text, /PROJECT/)
+  for (let n = 0; n < 50 && !changes; n++) await delay(20)
+  assert.ok(changes > 0)
+  assert.equal((await ca.listTools()).tools.some(x => x.name === tool), false)
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  for (let n = 0; n < 100 && !ctx.get('tools').get(tool, agents[0]); n++) await delay(50)
+  assert.match((await read(ca)).content[0].text, /PROJECT/)
+  assert.equal((await call(ca, tool, { value: 'back' })).content[0].text, 'heard:back')
+  def.sharedMcpEnabled = false
+  assert.equal((await call(ca, tool)).isError, true)
+  def.skillsMcpEnabled = false
+  assert.deepEqual((await ca.listTools()).tools, [])
+  delete def.sharedMcpEnabled
+  delete def.skillsMcpEnabled
+  await addSkill('project', 'HIDDEN', false)
+  assert.equal((await read(cb)).isError, true)
+  b.pendingPrompts.clear()
+  assert.equal((await call(cb, 'skills_list')).isError, true)
+  await fiber.dispose()
+  assert.equal(peers.AgentBridge.prototype.mcpServersForSession, original)
+})

@@ -1,0 +1,47 @@
+{
+  "name": "dsh-ntr-skill-mcp-bridge",
+  "version": "0.1.0",
+  "description": "Forward session-scoped Awoodwhale skills and mounted MCP tools to NTR root chats.",
+  "type": "module",
+  "main": "index.js",
+  "keywords": [
+    "dsh-plugin",
+    "dsh-ntr",
+    "deepseek-harness",
+    "mcp",
+    "skills"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "*.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=24.22.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@awoodwhale/dsh-skill-mcp-manager": "0.2.0",
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-mcp-client": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-scope": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.3",
+    "dsh-ntr": "0.7.1"
+  }
+}
