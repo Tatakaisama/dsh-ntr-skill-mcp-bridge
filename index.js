@@ -14,8 +14,8 @@ export async function loadPeers(base = import.meta.url) {
   const local = createRequire(base)
   const ntr = local.resolve('dsh-ntr/package.json')
   const manager = local.resolve('@awoodwhale/dsh-skill-mcp-manager/package.json')
-  if (local(ntr).version !== '0.7.1' || local(manager).version !== '0.2.0') {
-    throw new Error('Expected dsh-ntr 0.7.1 and @awoodwhale/dsh-skill-mcp-manager 0.2.0. Bridge not attached.')
+  if (local(manager).version !== '0.2.0') {
+    throw new Error('Expected @awoodwhale/dsh-skill-mcp-manager 0.2.0. Bridge not attached.')
   }
   const load = (pkg, file) => import(pathToFileURL(join(dirname(pkg), 'lib', file)).href)
   const { AgentBridge } = await load(ntr, 'bridge/agent-bridge.js')
@@ -23,8 +23,56 @@ export async function loadPeers(base = import.meta.url) {
   const { shouldIsolateScope } = await load(ntr, 'bridge/identity.js')
   const { SkillsService } = await load(ntr, 'bridge/skills-service.js')
   const { skillFlavorOf } = await load(ntr, 'impl/skills.js')
+  const { sessionAgentPreset } = await load(ntr, 'impl/session-log.js')
   const store = await load(manager, 'store.js')
-  return { AgentBridge, BridgeRegistryService, shouldIsolateScope, SkillsService, skillFlavorOf, store }
+  const required = {
+    bridgeFor: BridgeRegistryService?.prototype?.bridgeFor,
+    mcpServersForSession: AgentBridge?.prototype?.mcpServersForSession,
+    spawnAndConnect: AgentBridge?.prototype?.spawnAndConnect,
+    handleSessionUpdate: AgentBridge?.prototype?.handleSessionUpdate,
+    agentSkills: SkillsService?.prototype?.agentSkills,
+    shouldIsolateScope, skillFlavorOf, sessionAgentPreset,
+  }
+  for (const [key, value] of Object.entries(required)) {
+    if (typeof value !== 'function') throw new Error(`Incompatible dsh-ntr: missing ${key}(). Bridge not attached.`)
+  }
+  return { AgentBridge, BridgeRegistryService, shouldIsolateScope, SkillsService, skillFlavorOf, sessionAgentPreset, store }
+}
+
+// Manager 0.2.0 already stores all four composer lists by DSH session ID.
+// Skip just its reset callback, avoiding a clear/reapply window that would
+// remount MCP servers or overwrite a concurrent manual change.
+function keepComposerChoices(ctx, sessionAgentPreset) {
+  const manager = ctx.reflect._getImpl?.('skillMcpManager')
+  const owner = manager?.ctx.fiber
+  const runtime = manager?.value.runtime
+  const hooks = ctx.events._hooks?.['agent/turn-stopping'] ?? []
+  const resets = hooks.filter(hook => owner && hook.ctx.fiber === owner && !hook.removed)
+  if (resets.length !== 1 || typeof resets[0].callback !== 'function' || typeof runtime?.composerState !== 'function') {
+    throw new Error('Cannot identify the skill-mcp-manager turn reset listener. Bridge not attached.')
+  }
+  const [hook] = resets
+  const original = hook.callback
+  const read = runtime.composerState
+  function isNtrChat(session) {
+    return !!session?.header?.id && session.header.origin !== 'subagent' && sessionAgentPreset(session) === 'acp'
+  }
+  function reset(...args) {
+    const session = (args[0]?.agent ?? this)?.session
+    if (isNtrChat(session)) return
+    return original.apply(this, args)
+  }
+  function composerState(input) {
+    const state = read.call(this, input)
+    const agent = ctx.get('agents').list().find(a => a.session?.header?.id === state.sessionId)
+    return isNtrChat(agent?.session) ? { ...state, ntrSessionChoices: true } : state
+  }
+  runtime.composerState = composerState
+  hook.callback = reset
+  return () => {
+    if (hook.callback === reset) hook.callback = original
+    if (runtime.composerState === composerState) runtime.composerState = read
+  }
 }
 
 const installed = Symbol.for('dsh-ntr-skill-mcp-bridge.owner')
@@ -52,7 +100,7 @@ export function attach(ctx, peers, broker, config = {}) {
     }
     const { skills, mcp } = accessFor(def)
     if (!skills && !mcp) return originalRoute.call(this, id, scope)
-    // NTR 0.7.1 normally multiplexes chats. Only the registry's key selection
+    // NTR may multiplex chats. Only the registry's key selection
     // needs an isolated scope. Never enable delegation on the constructed bridge
     // or mutate the real definition, registry or saved agent configuration.
     const view = Object.create(this)
@@ -104,8 +152,9 @@ export async function apply(ctx, config = {}) {
   }
   const peers = await loadPeers()
   const broker = await startBroker()
-  let timer, detach
+  let timer, detach, restoreComposer
   try {
+    restoreComposer = keepComposerChoices(ctx, peers.sessionAgentPreset)
     detach = attach(ctx, peers, broker, config)
     const changed = () => {
       clearTimeout(timer)
@@ -117,10 +166,12 @@ export async function apply(ctx, config = {}) {
     })
     ctx.effect(() => () => {
       clearTimeout(timer)
+      restoreComposer()
       detach()
       broker.close()
     })
   } catch (error) {
+    restoreComposer?.()
     detach?.()
     broker.close()
     throw error

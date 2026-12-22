@@ -23,6 +23,8 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   const peers = await plugin.loadPeers()
   const ctx = new Context()
   const agents = ['a', 'b'].map(id => ({ session: { header: { id, cwd: dir } } }))
+  agents[0].session.header.agentPreset = 'acp'
+  agents[1].session.header.agentPreset = 'standard'
   const clients = []
   const fixtures = []
   t.after(async () => {
@@ -123,10 +125,48 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   for (let n = 0; n < 50 && !changes; n++) await delay(20)
   assert.ok(changes > 0)
   assert.equal((await ca.listTools()).tools.some(x => x.name === tool), false)
+  const state = async sessionId => (await m.composerState({ sessionId })).temp
+  assert.equal((await m.composerState({ sessionId: 'a' })).ntrSessionChoices, true)
+  assert.equal((await m.composerState({ sessionId: 'b' })).ntrSessionChoices, undefined)
+  const off = { offSkills: ['sample'], offServers: ['example'], onSkills: [], onServers: [] }
+  const on = { offSkills: [], offServers: [], onSkills: ['sample'], onServers: ['example'] }
+  const empty = { offSkills: [], offServers: [], onSkills: [], onServers: [] }
+  let observed = 0
+  const stopObserving = ctx.on('agent/turn-stopping', () => { observed++ })
+  for (let turn = 0; turn < 3; turn++) {
+    await ctx.serial(agents[0], 'agent/turn-stopping', { agent: agents[0] })
+    assert.deepEqual(await state('a'), off)
+    assert.equal((await read(ca)).isError, true)
+    assert.equal((await call(ca, tool)).isError, true)
+    assert.doesNotMatch((await call(ca, 'skills_list')).content[0].text, /sample/)
+  }
+  assert.equal(observed, 3)
+  stopObserving()
+  await m.setTemp({ sessionId: 'b', ...off })
+  ctx.emit('agent/turn-stopping', { agent: agents[1] })
+  assert.deepEqual(await state('b'), empty)
+  assert.deepEqual(await state('a'), off)
+  agents[1].session.events = [{ type: 'agent-preset/selected', data: { agentPreset: 'acp' } }]
+  await m.setTemp({ sessionId: 'b', ...off })
+  ctx.emit(agents[1], 'agent/turn-stopping')
+  assert.deepEqual(await state('b'), off)
+  agents[1].session.header.origin = 'subagent'
+  ctx.emit(agents[1], 'agent/turn-stopping')
+  assert.deepEqual(await state('b'), empty)
+  delete agents[1].session.header.origin
+  await m.setTemp({ sessionId: 'b', ...off })
+  agents[1].session.events.push({ type: 'agent-preset/selected', data: { agentPreset: 'standard' } })
+  ctx.emit(agents[1], 'agent/turn-stopping')
+  assert.deepEqual(await state('b'), empty)
+  await m.setTemp({ sessionId: 'a', ...on })
   ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.deepEqual(await state('a'), on)
   for (let n = 0; n < 100 && !ctx.get('tools').get(tool, agents[0]); n++) await delay(50)
   assert.match((await read(ca)).content[0].text, /PROJECT/)
   assert.equal((await call(ca, tool, { value: 'back' })).content[0].text, 'heard:back')
+  await m.setTemp({ sessionId: 'a', ...empty })
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.deepEqual(await state('a'), empty)
   def.sharedMcpEnabled = false
   assert.equal((await call(ca, tool)).isError, true)
   def.skillsMcpEnabled = false
@@ -144,7 +184,23 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   const toggle = async enabled => assert.equal((await m.toggleSkills({ ...target, enabled })).error, undefined)
   const service = new peers.SkillsService({ defOf: () => ({ id: 'agy', command: 'agy', args: ['acp'] }), workspaceRoot: () => dir })
   const menu = async id => (await service.agentSkills(id, 'agy')).skills.map(row => row.name)
+  const codexFolder = join(dir, '.codex', 'skills', 'another-folder')
+  mkdirSync(codexFolder, { recursive: true })
+  copyFileSync(new URL('fixtures/SKILL.md', import.meta.url), join(codexFolder, 'SKILL.md'))
+  const codexMenu = new peers.SkillsService({ defOf: () => ({ id: 'codex', command: 'codex', args: [] }), workspaceRoot: () => dir })
+  const codexNames = async () => (await codexMenu.agentSkills('a', 'codex')).skills.map(row => row.name)
+  assert.ok((await codexNames()).includes('pasted-skill'))
   assert.ok((await menu('a')).includes('pasted-skill'))
+  await m.setTemp({ sessionId: 'a', offSkills: ['pasted-skill', 'sample'] })
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.equal((await menu('a')).includes('pasted-skill'), false)
+  assert.equal((await codexNames()).includes('pasted-skill'), false)
+  assert.ok((await menu('b')).includes('pasted-skill'))
+  await m.setTemp({ sessionId: 'a', onSkills: ['pasted-skill'] })
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.ok((await menu('a')).includes('pasted-skill'))
+  assert.ok((await codexNames()).includes('pasted-skill'))
+  await m.setTemp({ sessionId: 'a', ...empty })
   await toggle(false)
   assert.equal((await menu('a')).includes('pasted-skill'), false)
   assert.doesNotMatch((await call(ca, 'skills_list')).content[0].text, /pasted-skill/)
@@ -190,6 +246,10 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   b.pendingPrompts.clear()
   assert.equal((await call(cb, 'skills_list')).isError, true)
   await fiber.dispose()
+  assert.equal((await m.composerState({ sessionId: 'a' })).ntrSessionChoices, undefined)
+  await m.setTemp({ sessionId: 'a', offSkills: ['sample'] })
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.deepEqual(await state('a'), empty)
   assert.equal((await inspect(claude)).settings, undefined)
   assert.equal(peers.SkillsService.prototype.agentSkills, originalMenu)
   assert.equal(peers.AgentBridge.prototype.spawnAndConnect, originalSpawn)

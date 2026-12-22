@@ -3,7 +3,7 @@ import { agyOverlay, isAgy } from './agy.js'
 
 // CLI startup settings last for a whole process. Never turn a composer-only
 // exception into a permanent grant (or denial) for the rest of that process.
-export async function deniedSkills(ctx, store, sessionId, fallback, menu = false) {
+export async function deniedSkills(ctx, store, sessionId, fallback, menu) {
   const sessions = ctx.get('agents').list().map(agent => agent.session?.header ?? agent.session ?? agent)
   const session = sessions.find(row => row.id === sessionId)
   const cwd = session?.cwd || fallback
@@ -16,9 +16,7 @@ export async function deniedSkills(ctx, store, sessionId, fallback, menu = false
   if (!source) return []
   const valid = source.skills.filter(item => item.valid)
   if (!menu || !session) return valid.filter(item => !item.enabled || !item.modelInvocable)
-  const { names } = await manager.skillCatalog({ scope: 'session', sessionId })
-  if (!names) throw new Error('dsh-managed: cannot read session skill switches')
-  const effective = new Map(names.map(row => [row.name, row]))
+  const effective = new Map(menu.skills.map(row => [row.name, row]))
   return valid.filter(item => {
     const row = effective.get(item.name)
     return row?.scope === 'project' && row.dir === source.dir
@@ -95,8 +93,12 @@ export function attachNative(ctx, peers, active, config) {
   async function menu(id, agentId) {
     const result = await originalMenu.call(this, id, agentId)
     if (disposed || !id || !active(this.host.defOf(agentId)) || !result.skills.length) return result
-    const denied = await deniedSkills(ctx, store, id, this.host.workspaceRoot(id), true)
-    const names = new Set(denied.map(item => item.name))
+    const state = await ctx.get('skillMcpManager').composerState({ sessionId: id })
+    if (state.sessionId !== id || !state.skills) throw new Error('dsh-managed: cannot read session skill switches')
+    const denied = await deniedSkills(ctx, store, id, this.host.workspaceRoot(id), state)
+    // The composer also controls names outside the project's .agents directory.
+    const names = new Set(state.ntrSessionChoices ? state.temp.offSkills : [])
+    for (const item of denied) names.add(item.name)
     // NTR caches by workspace, not by session. Do not modify the shared rows.
     return { ...result, skills: result.skills.filter(row => !names.has(row.name)) }
   }
