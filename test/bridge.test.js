@@ -126,8 +126,6 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   assert.ok(changes > 0)
   assert.equal((await ca.listTools()).tools.some(x => x.name === tool), false)
   const state = async sessionId => (await m.composerState({ sessionId })).temp
-  assert.equal((await m.composerState({ sessionId: 'a' })).ntrSessionChoices, true)
-  assert.equal((await m.composerState({ sessionId: 'b' })).ntrSessionChoices, undefined)
   const off = { offSkills: ['sample'], offServers: ['example'], onSkills: [], onServers: [] }
   const on = { offSkills: [], offServers: [], onSkills: ['sample'], onServers: ['example'] }
   const empty = { offSkills: [], offServers: [], onSkills: [], onServers: [] }

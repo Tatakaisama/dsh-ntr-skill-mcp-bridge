@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { startBroker, serverName } from './broker.js'
 import { catalog } from './catalog.js'
+import { attachComposerOverrides } from './composer-overrides.js'
 import { attachNative } from './native.js'
 
 export const name = 'dsh-ntr-skill-mcp-bridge'
@@ -39,46 +40,10 @@ export async function loadPeers(base = import.meta.url) {
   return { AgentBridge, BridgeRegistryService, shouldIsolateScope, SkillsService, skillFlavorOf, sessionAgentPreset, store }
 }
 
-// Manager 0.2.0 already stores all four composer lists by DSH session ID.
-// Skip just its reset callback, avoiding a clear/reapply window that would
-// remount MCP servers or overwrite a concurrent manual change.
-function keepComposerChoices(ctx, sessionAgentPreset) {
-  const manager = ctx.reflect._getImpl?.('skillMcpManager')
-  const owner = manager?.ctx.fiber
-  const runtime = manager?.value.runtime
-  const hooks = ctx.events._hooks?.['agent/turn-stopping'] ?? []
-  const resets = hooks.filter(hook => owner && hook.ctx.fiber === owner && !hook.removed)
-  if (resets.length !== 1 || typeof resets[0].callback !== 'function' || typeof runtime?.composerState !== 'function') {
-    throw new Error('Cannot identify the skill-mcp-manager turn reset listener. Bridge not attached.')
-  }
-  const [hook] = resets
-  const original = hook.callback
-  const read = runtime.composerState
-  function isNtrChat(session) {
-    return !!session?.header?.id && session.header.origin !== 'subagent' && sessionAgentPreset(session) === 'acp'
-  }
-  function reset(...args) {
-    const session = (args[0]?.agent ?? this)?.session
-    if (isNtrChat(session)) return
-    return original.apply(this, args)
-  }
-  function composerState(input) {
-    const state = read.call(this, input)
-    const agent = ctx.get('agents').list().find(a => a.session?.header?.id === state.sessionId)
-    return isNtrChat(agent?.session) ? { ...state, ntrSessionChoices: true } : state
-  }
-  runtime.composerState = composerState
-  hook.callback = reset
-  return () => {
-    if (hook.callback === reset) hook.callback = original
-    if (runtime.composerState === composerState) runtime.composerState = read
-  }
-}
-
 const installed = Symbol.for('dsh-ntr-skill-mcp-bridge.owner')
 
 export function attach(ctx, peers, broker, config = {}) {
-  const { AgentBridge, BridgeRegistryService, shouldIsolateScope, store } = peers
+  const { AgentBridge, BridgeRegistryService, shouldIsolateScope, sessionAgentPreset, store } = peers
   const registry = BridgeRegistryService.prototype
   const bridge = AgentBridge.prototype
   const originalRoute = registry.bridgeFor
@@ -91,6 +56,12 @@ export function attach(ctx, peers, broker, config = {}) {
     skills: config.skills !== false && def.skillsMcpEnabled !== false,
     mcp: config.mcp !== false && def.sharedMcpEnabled !== false,
   })
+  const isNtrChat = sessionId => {
+    const agent = ctx.get('agents').list().find(agent => agent.session?.header?.id === sessionId)
+    const session = agent?.session
+    return !!session?.header?.id && session.header.origin !== 'subagent' && sessionAgentPreset(session) === 'acp'
+  }
+  const detachComposerOverrides = attachComposerOverrides(ctx, ctx.get('skillMcpManager'), isNtrChat)
   let disposed = false
 
   function route(id, scope) {
@@ -136,6 +107,7 @@ export function attach(ctx, peers, broker, config = {}) {
   registry.bridgeFor = route
   return () => {
     disposed = true
+    detachComposerOverrides()
     detachNative?.()
     if (bridge.mcpServersForSession === servers) bridge.mcpServersForSession = originalServers
     if (registry.bridgeFor === route) registry.bridgeFor = originalRoute
@@ -152,9 +124,8 @@ export async function apply(ctx, config = {}) {
   }
   const peers = await loadPeers()
   const broker = await startBroker()
-  let timer, detach, restoreComposer
+  let timer, detach
   try {
-    restoreComposer = keepComposerChoices(ctx, peers.sessionAgentPreset)
     detach = attach(ctx, peers, broker, config)
     const changed = () => {
       clearTimeout(timer)
@@ -166,12 +137,10 @@ export async function apply(ctx, config = {}) {
     })
     ctx.effect(() => () => {
       clearTimeout(timer)
-      restoreComposer()
       detach()
       broker.close()
     })
   } catch (error) {
-    restoreComposer?.()
     detach?.()
     broker.close()
     throw error
