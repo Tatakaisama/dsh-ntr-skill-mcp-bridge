@@ -31,7 +31,7 @@ export async function startBroker() {
       clearTimeout(grant.timer)
       socket.setTimeout(0)
       grant.socket = socket
-      const server = new Server({ name: serverName, version: '0.4.0' }, {
+      const server = new Server({ name: serverName, version: '0.3.3' }, {
         capabilities: { tools: { listChanged: true } },
         instructions: 'Prefer native workspace skills when available. Use skills_list and skills_read for additional DSH skills. Enabled DSH MCP tools are also listed here.',
       })
