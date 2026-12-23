@@ -65,6 +65,7 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   const original = peers.AgentBridge.prototype.mcpServersForSession
   const originalMenu = peers.SkillsService.prototype.agentSkills
   const originalSpawn = peers.AgentBridge.prototype.spawnAndConnect
+  const originalAcquire = peers.SessionBootService.prototype.getOrCreateDshSession
   const fiber = ctx.plugin(plugin)
   await fiber.await()
   assert.notEqual(peers.AgentBridge.prototype.mcpServersForSession, original)
@@ -240,10 +241,56 @@ test('real manager, DSH ToolRuntime, NTR registry and ACP launch → stdio → e
   assert.equal((await inspect(claude)).settings, undefined)
   assert.equal((await inspect(await fixture('codex-acp'))).rules, undefined)
   assert.ok((await menu('a')).includes('pasted-skill'))
+
+  // Use NTR's real menu release and turn acquisition paths, including the
+  // parked session record, process replacement and session/load handshake.
+  const sessions = {
+    sessionAt: () => opened, sessionsOf: () => [opened], lockedAgentFor: () => opened.agentId,
+    lockChatAgent() {}, hasChoice: () => true,
+  }
+  const holder = new peers.BridgeRegistryService({
+    registry: sessions, defOf: () => codex.def, makeBridge: () => codex, disposeTurnStreamsOf() {},
+  })
+  holder.bridgeFor(opened.agentId, codex.scope)
+  const boot = new peers.SessionBootService({
+    registry: sessions, bridgeRegistry: holder, persistAgents() {},
+    choices: { syncConversationRoute() {}, applyChatChoice() {}, applyAgentDefaultMode() {} },
+  })
+  const acquire = () => boot.getOrCreateDshSession('a', opened.agentId, dir)
+  const first = codex.conn
+  await m.setTemp({ sessionId: 'a', onSkills: ['pasted-skill'] })
+  assert.equal(await acquire(), opened)
+  assert.notEqual(codex.conn, first)
+  assert.equal((await inspect(codex)).rules, undefined)
+  const second = codex.conn
+  await m.setTemp({ sessionId: 'a', offSkills: ['pasted-skill'] })
+  assert.deepEqual((await inspect(claude, 'session/load')).settings.skillOverrides, { 'pasted-skill': 'off' })
+  assert.equal((await menu('b')).includes('pasted-skill'), true)
+  codex.pendingPrompts.set(opened.sessionId, 1)
+  await assert.rejects(acquire(), /正忙/)
+  codex.pendingPrompts.clear()
+  assert.equal(codex.conn, second)
+  const caps = codex.initResult.agentCapabilities
+  caps.loadSession = false
+  await assert.rejects(acquire(), /session\/load/)
+  assert.equal(codex.conn, second)
+  caps.loadSession = true
+  assert.equal(await acquire(), opened)
+  assert.notEqual(codex.conn, second)
+  const filtered = codex.conn
+  const rules = (await inspect(codex)).rules
+  assert.deepEqual(rules.map(rule => rule.path).sort(), [manifest, join(codexFolder, 'SKILL.md')].sort())
+  ctx.emit('agent/turn-stopping', { agent: agents[0] })
+  assert.equal(await acquire(), opened)
+  assert.equal(codex.conn, filtered)
+  await m.setTemp({ sessionId: 'a', ...empty })
+  assert.equal(await acquire(), opened)
+  assert.equal((await inspect(codex)).rules, undefined)
   await toggle(false)
   b.pendingPrompts.clear()
   assert.equal((await call(cb, 'skills_list')).isError, true)
   await fiber.dispose()
+  assert.equal(peers.SessionBootService.prototype.getOrCreateDshSession, originalAcquire)
   assert.equal((await m.composerState({ sessionId: 'a' })).ntrSessionChoices, undefined)
   await m.setTemp({ sessionId: 'a', offSkills: ['sample'] })
   ctx.emit('agent/turn-stopping', { agent: agents[0] })

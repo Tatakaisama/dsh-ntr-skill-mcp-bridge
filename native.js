@@ -1,9 +1,10 @@
 import { join, relative } from 'node:path'
 import { agyOverlay, isAgy } from './agy.js'
 
-// CLI startup settings last for a whole process. Never turn a composer-only
-// exception into a permanent grant (or denial) for the rest of that process.
-export async function deniedSkills(ctx, store, sessionId, fallback, menu) {
+// Project .agents defaults remain authoritative unless this chat selected
+// an exception. Other native sources are opt-in by name: the manager disables
+// entire CLI-specific sources by default, even when the CLI uses them.
+export async function deniedSkills(ctx, store, sessionId, fallback, temp, flavor) {
   const sessions = ctx.get('agents').list().map(agent => agent.session?.header ?? agent.session ?? agent)
   const session = sessions.find(row => row.id === sessionId)
   const cwd = session?.cwd || fallback
@@ -12,16 +13,31 @@ export async function deniedSkills(ctx, store, sessionId, fallback, menu) {
   const manager = ctx.get('skillMcpManager')
   const { sources } = await manager.listSkills({ scope: 'project', root })
   if (!sources) throw new Error('dsh-managed: cannot read project skill switches')
-  const source = sources.find(row => relative(join(root, '.agents', 'skills'), row.dir) === '')
-  if (!source) return []
-  const valid = source.skills.filter(item => item.valid)
-  if (!menu || !session) return valid.filter(item => !item.enabled || !item.modelInvocable)
-  const effective = new Map(menu.skills.map(row => [row.name, row]))
-  return valid.filter(item => {
-    const row = effective.get(item.name)
-    return row?.scope === 'project' && row.dir === source.dir
-      ? !row.enabled || !row.modelInvocable : !item.enabled || !item.modelInvocable
-  })
+  const off = new Set(temp?.offSkills)
+  const on = new Set(temp?.onSkills)
+  const denied = new Map()
+  const project = sources.find(row => relative(join(root, '.agents', 'skills'), row.dir) === '')
+  for (const item of project?.skills ?? []) {
+    if (!item.valid) continue
+    if (!item.modelInvocable || off.has(item.name) || (!item.enabled && !on.has(item.name))) {
+      denied.set(item.path, item)
+    }
+  }
+  if (flavor && off.size) {
+    const global = await manager.listSkills({ scope: 'global' })
+    if (!global.sources) throw new Error('dsh-managed: cannot read global skill switches')
+    for (const source of [...sources, ...global.sources]) {
+      if (source.id !== 'agents' && source.id !== flavor) continue
+      for (const item of source.skills) {
+        if (item.valid && off.has(item.name)) denied.set(item.path, item)
+      }
+    }
+  }
+  return [...denied.values()]
+}
+
+function policyKey(denied) {
+  return JSON.stringify(denied.map(item => [item.path, item.name]).sort())
 }
 
 function record(value, key) {
@@ -69,16 +85,19 @@ export function agyLaunch(def) {
   return { ...def, args: [...def.args, `${flag}=false`] }
 }
 
-export function attachNative(ctx, peers, active, config) {
+export function attachNative(ctx, peers, active, config, choices = () => undefined) {
   const { AgentBridge, SkillsService, skillFlavorOf, store } = peers
   const bridge = AgentBridge.prototype
   const service = SkillsService.prototype
+  const boot = peers.SessionBootService?.prototype
+  const originalAcquire = boot?.getOrCreateDshSession
   const originalSpawn = bridge.spawnAndConnect
   const originalUpdate = bridge.handleSessionUpdate
   const originalMenu = service.agentSkills
   const connections = new Set()
   const originals = new WeakMap()
   const blockedCommands = new WeakMap()
+  const applied = new WeakMap()
   let disposed = false
 
   function retainOverlay(conn, overlay) {
@@ -95,12 +114,48 @@ export function attachNative(ctx, peers, active, config) {
     if (disposed || !id || !active(this.host.defOf(agentId)) || !result.skills.length) return result
     const state = await ctx.get('skillMcpManager').composerState({ sessionId: id })
     if (state.sessionId !== id || !state.skills) throw new Error('dsh-managed: cannot read session skill switches')
-    const denied = await deniedSkills(ctx, store, id, this.host.workspaceRoot(id), state)
+    const denied = await deniedSkills(ctx, store, id, this.host.workspaceRoot(id), state.temp)
     // The composer also controls names outside the project's .agents directory.
     const names = new Set(state.ntrSessionChoices ? state.temp.offSkills : [])
     for (const item of denied) names.add(item.name)
     // NTR caches by workspace, not by session. Do not modify the shared rows.
     return { ...result, skills: result.skills.filter(row => !names.has(row.name)) }
+  }
+
+  // NTR owns the transition from a live session to a parked record and back.
+  // Do this before turn acquisition, never in the middle of an ACP prompt.
+  async function refreshNative({ registry, bridgeRegistry }, id, agentId) {
+    const session = registry.sessionAt(id, agentId)
+    if (!session || bridgeRegistry.isStopping(agentId)) return
+    const owner = bridgeRegistry.bridgeOwning(agentId, session.sessionId)
+    if (owner?.scope?.kind !== 'chat' || owner.scope.dshSessionId !== id || !active(owner.def)) return
+    const conn = owner.conn
+    const live = () => owner.conn === conn && owner.hasSession(session.sessionId) === session
+    if (!conn || !live()) return
+    const current = applied.get(conn)
+    if (current) {
+      const denied = await deniedSkills(ctx, store, id, session.cwd, choices(id), current.flavor)
+      if (current.key === policyKey(denied)) return
+    } else {
+      // A plugin reload leaves existing NTR processes alive. Reconnect once
+      // so the new bridge owns both their policy and the new MCP connection.
+      const { command, args } = owner.def
+      if (!isAgy(owner.def) && !['codex', 'claude'].includes(skillFlavorOf(command, args))) return
+    }
+    if (disposed || !live() || bridgeRegistry.isStopping(agentId)) return
+    if (owner.sessionList.length !== 1 || registry.sessionsOf(id).some(row => row !== session)) {
+      throw new Error('dsh-managed: cannot refresh native skills on a shared CLI process')
+    }
+    const result = bridgeRegistry.releaseChatSession(id)
+    if (result.status === 'no-resume') {
+      throw new Error('dsh-managed: 此 CLI 不支持 session/load，请新建会话以应用原生技能开关。')
+    }
+    if (result.status === 'busy') throw new Error('dsh-managed: CLI 正忙，请等待当前任务完成后重试。')
+  }
+
+  async function acquire(id, agentId, ...rest) {
+    if (!disposed && id) await refreshNative(this.host, id, agentId)
+    return originalAcquire.call(this, id, agentId, ...rest)
   }
 
   // codex-acp builds $name completions from skills/list independently of
@@ -120,8 +175,12 @@ export function attachNative(ctx, peers, active, config) {
     const original = client.request
     async function request(method, params, ...rest) {
       if (!disposed && (method === 'session/new' || method === 'session/load') && active(owner.def)) {
-        const denied = await deniedSkills(ctx, store, id, params.cwd)
-        if (!disposed) params = claudeParams(params, denied)
+        const denied = await deniedSkills(ctx, store, id, params.cwd, choices(id), 'claude')
+        if (!disposed) {
+          const result = await original.call(this, method, claudeParams(params, denied), ...rest)
+          applied.set(conn, { flavor: 'claude', key: policyKey(denied) })
+          return result
+        }
       }
       return original.call(this, method, params, ...rest)
     }
@@ -140,11 +199,13 @@ export function attachNative(ctx, peers, active, config) {
     if (disposed || this.scope?.kind !== 'chat' || !id || !active(def)) return originalSpawn.call(this, epoch)
     const flavor = skillFlavorOf(def.command, def.args)
     const agy = isAgy(def)
-    let launch = def, overlay
+    let launch = def, overlay, policy
     if (flavor === 'codex' || agy) {
-      const denied = await deniedSkills(ctx, store, id, this.wantedSpawnCwd || def.cwd)
+      const kind = agy ? 'agy' : 'codex'
+      const denied = await deniedSkills(ctx, store, id, this.wantedSpawnCwd || def.cwd, choices(id), kind)
       if (this.teardownEpoch !== epoch) return
       if (!disposed && active(def)) {
+        policy = { flavor: kind, key: policyKey(denied) }
         if (agy) {
           // Keep the old opt-in flag for compatibility; it is NOT the filter.
           if (config.agyBridgeOnly) launch = agyLaunch(def)
@@ -164,6 +225,7 @@ export function attachNative(ctx, peers, active, config) {
     try {
       await originalSpawn.call(this, epoch)
       if (!disposed && this.teardownEpoch === epoch && this.conn) {
+        if (policy) applied.set(this.conn, policy)
         if (flavor === 'claude') hookClaude(this.conn, id, this)
         if (overlay) {
           retainOverlay(this.conn, overlay)
@@ -177,10 +239,12 @@ export function attachNative(ctx, peers, active, config) {
   }
 
   bridge.spawnAndConnect = spawn
+  if (boot) boot.getOrCreateDshSession = acquire
   bridge.handleSessionUpdate = update
   service.agentSkills = menu
   return () => {
     disposed = true
+    if (boot?.getOrCreateDshSession === acquire) boot.getOrCreateDshSession = originalAcquire
     if (bridge.spawnAndConnect === spawn) bridge.spawnAndConnect = originalSpawn
     if (bridge.handleSessionUpdate === update) bridge.handleSessionUpdate = originalUpdate
     if (service.agentSkills === menu) service.agentSkills = originalMenu

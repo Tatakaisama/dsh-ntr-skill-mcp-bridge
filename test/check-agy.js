@@ -31,7 +31,7 @@ try {
   copyFileSync(fixture, file)
   const manager = await import('@awoodwhale/dsh-skill-mcp-manager')
   const peers = await plugin.loadPeers()
-  const agents = ['before', 'filtered', 'restored', 'resumed'].map(id => ({ session: { header: { id, cwd } } }))
+  const agents = ['before', 'filtered', 'restored', 'resumed'].map(id => ({ session: { header: { id, cwd, agentPreset: 'acp' } } }))
   ctx.provide('agents', { list: () => agents })
   ctx.provide('skills', { registerProvider() {} })
   ctx.provide('acpSaveGate', {})
@@ -46,8 +46,14 @@ try {
   const saved = await m.saveSkill({ ...project, name: 'keep-skill', description: 'Control skill', content: 'Test.' })
   assert.equal(saved.error, undefined)
   await ctx.plugin(plugin).await()
+  const sessions = {
+    sessionsOf: id => bridges.flatMap(b => [...b.sessionList, ...b.releasedList]).filter(s => s.dshSessionId === id),
+    sessionAt: id => sessions.sessionsOf(id)[0],
+    lockedAgentFor: () => 'agy', lockChatAgent() {}, hasChoice: () => true,
+  }
   const def = { id: 'agy', command: 'agy.exe', args: ['acp', '--disable-telemetry'], cwd, allowedCwdRoots: [cwd], mcpServers: [] }
   const registry = new peers.BridgeRegistryService({
+    registry: sessions, disposeTurnStreamsOf() {},
     defOf: () => def,
     makeBridge(definition, ...args) {
       const bridge = new peers.AgentBridge(definition, { broadcast() {} }, 100, () => {})
@@ -57,8 +63,9 @@ try {
     },
   })
   async function launch(id, enabled, resume) {
-    const toggled = await m.toggleSkills({ ...project, names: ['pasted-skill'], enabled })
+    const toggled = await m.setTemp({ sessionId: id, [enabled ? 'onSkills' : 'offSkills']: ['pasted-skill'] })
     assert.equal(toggled.error, undefined)
+    await ctx.serial('agent/turn-stopping', { agent: agents.find(a => a.session.header.id === id) })
     const bridge = registry.bridgeFor('agy', { kind: 'chat', dshSessionId: id })
     const update = bridge.handleSessionUpdate
     let raw
@@ -92,6 +99,23 @@ try {
   assert.ok(first.session.availableCommands.some(c => c.name === 'pasted-skill'))
   assert.ok(!filtered.session.availableCommands.some(c => c.name === 'pasted-skill'))
   assert.ok(existsSync(masks[0]))
+  const boot = new peers.SessionBootService({
+    registry: sessions, bridgeRegistry: registry, persistAgents() {},
+    choices: { syncConversationRoute() {}, applyChatChoice() {}, applyAgentDefaultMode() {} },
+  })
+  for (const enabled of [false, true]) {
+    const oldProcess = first.bridge.child
+    const result = await m.setTemp({ sessionId: 'before', [enabled ? 'onSkills' : 'offSkills']: ['pasted-skill'] })
+    assert.equal(result.error, undefined)
+    const resumed = await boot.getOrCreateDshSession('before', 'agy', cwd)
+    assert.equal(resumed, first.session)
+    assert.notEqual(first.bridge.child, oldProcess)
+    const visible = name => resumed.availableCommands?.some(cmd => cmd.name === name)
+    for (let i = 0; i < 100 && (!visible('keep-skill') || visible('pasted-skill') !== enabled); i++) await delay(50)
+    assert.ok(visible('keep-skill'))
+    assert.equal(visible('pasted-skill'), enabled)
+    console.log('Same Agy conversation after session/load, pasted-skill enabled:', enabled)
+  }
   await restored.bridge.shutdown()
   await launch('resumed', false, restored.session.acpSessionId)
   assert.notEqual(masks[0], masks[1])

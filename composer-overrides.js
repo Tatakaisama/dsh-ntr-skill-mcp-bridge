@@ -1,64 +1,65 @@
-const keys = ['offSkills', 'onSkills', 'offServers', 'onServers']
-
-function names(value) {
-  if (!Array.isArray(value)) return []
-  return [...new Set(value.map(value => String(value)).filter(Boolean))].sort()
-}
-
-function tempOf(input = {}) {
-  return Object.fromEntries(keys.map(key => [key, names(input[key])]))
-}
-
-function hasOverrides(temp) {
-  return keys.some(key => temp[key].length > 0)
-}
-
-function sessionIdOf(agent) {
-  const session = agent?.session?.header ?? agent?.session ?? agent
-  return typeof session?.id === 'string' ? session.id : ''
-}
-
-// The manager deliberately clears its composer switches when a turn stops.
-// Keep an NTR-chat-only copy in this bridge and restore it after that cleanup,
-// without depending on the manager's private event-hook implementation.
-export function attachComposerOverrides(ctx, manager, active) {
-  const original = manager.setTemp
-  if (typeof original !== 'function') throw new Error('dsh-managed: setTemp is unavailable')
+// Manager 0.2.0 persists session.temp in its own atomic store. Rehydrate all
+// rows, including archived chats which have no live agent at plugin startup.
+// Only an active ACP root may retain a choice across a turn boundary.
+export function attachComposerOverrides(ctx, manager, active, store) {
+  const runtime = manager.runtime
+  const { setTemp, composerState, deleteScope } = runtime
   const remembered = new Map()
-  let closed = false
-
-  async function restore(sessionId) {
-    const temp = remembered.get(sessionId)
-    if (closed || !temp || !active(sessionId)) return
-    try {
-      await original.call(manager, { sessionId, ...temp })
-    } catch {
-      // A session can disappear while the turn-end notification is in flight.
-    }
+  for (const row of runtime.view().sessions) {
+    if (store.hasTemp(row)) remembered.set(row.id, row.temp)
   }
 
-  async function setTemp(input) {
-    const result = await original.call(manager, input)
-    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : ''
-    if (!closed && sessionId && active(sessionId) && !result?.error) {
-      const temp = tempOf(input)
-      if (hasOverrides(temp)) remembered.set(sessionId, temp)
-      else remembered.delete(sessionId)
-    }
+  function choices(id) {
+    return active(id) ? remembered.get(id) : undefined
+  }
+
+  // Wrap the synchronous commit under the public RPC facade. This also covers
+  // RPC handlers bound before the bridge was installed. A failed write throws
+  // before the in-memory mirror changes.
+  function save(input) {
+    const result = setTemp(input)
+    const id = input.sessionId
+    const temp = store.normalizeTemp(input)
+    if (active(id) && store.hasTemp({ temp })) remembered.set(id, temp)
+    else remembered.delete(id)
     return result
   }
 
-  manager.setTemp = setTemp
-  ctx.on('agent/turn-stopping', function (payload) {
-    const sessionId = sessionIdOf(payload?.agent ?? this)
-    if (!sessionId) return
-    if (active(sessionId)) void restore(sessionId)
-    else remembered.delete(sessionId)
+  function remove(input) {
+    const result = deleteScope(input)
+    if (input.scope === 'session') remembered.delete(input.sessionId)
+    return result
+  }
+
+  function state(input) {
+    const result = composerState(input)
+    if (active(result.sessionId)) result.ntrSessionChoices = true
+    return result
+  }
+
+  runtime.setTemp = save
+  runtime.deleteScope = remove
+  runtime.composerState = state
+  const off = ctx.on('agent/turn-stopping', function (payload) {
+    const agent = payload?.agent ?? this
+    const id = (agent?.session?.header ?? agent?.session ?? agent)?.id
+    const temp = remembered.get(id)
+    if (!temp) return
+    if (!active(id)) {
+      remembered.delete(id)
+      return
+    }
+    // Registered after the manager's one-turn cleanup. Commit immediately,
+    // before any following listener or the next prompt reads the catalog.
+    setTemp({ sessionId: id, ...temp })
   })
 
-  return () => {
-    closed = true
+  function detach() {
+    off()
     remembered.clear()
-    if (manager.setTemp === setTemp) manager.setTemp = original
+    if (runtime.setTemp === save) runtime.setTemp = setTemp
+    if (runtime.deleteScope === remove) runtime.deleteScope = deleteScope
+    if (runtime.composerState === state) runtime.composerState = composerState
   }
+  return { choices, detach }
 }

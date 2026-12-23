@@ -23,11 +23,14 @@ export async function loadPeers(base = import.meta.url) {
   const { BridgeRegistryService } = await load(ntr, 'bridge/bridge-registry-service.js')
   const { shouldIsolateScope } = await load(ntr, 'bridge/identity.js')
   const { SkillsService } = await load(ntr, 'bridge/skills-service.js')
+  const { SessionBootService } = await load(ntr, 'bridge/session-boot-service.js')
   const { skillFlavorOf } = await load(ntr, 'impl/skills.js')
   const { sessionAgentPreset } = await load(ntr, 'impl/session-log.js')
   const store = await load(manager, 'store.js')
   const required = {
     bridgeFor: BridgeRegistryService?.prototype?.bridgeFor,
+    releaseChatSession: BridgeRegistryService?.prototype?.releaseChatSession,
+    getOrCreateDshSession: SessionBootService?.prototype?.getOrCreateDshSession,
     mcpServersForSession: AgentBridge?.prototype?.mcpServersForSession,
     spawnAndConnect: AgentBridge?.prototype?.spawnAndConnect,
     handleSessionUpdate: AgentBridge?.prototype?.handleSessionUpdate,
@@ -37,7 +40,7 @@ export async function loadPeers(base = import.meta.url) {
   for (const [key, value] of Object.entries(required)) {
     if (typeof value !== 'function') throw new Error(`Incompatible dsh-ntr: missing ${key}(). Bridge not attached.`)
   }
-  return { AgentBridge, BridgeRegistryService, shouldIsolateScope, SkillsService, skillFlavorOf, sessionAgentPreset, store }
+  return { AgentBridge, BridgeRegistryService, SessionBootService, shouldIsolateScope, SkillsService, skillFlavorOf, sessionAgentPreset, store }
 }
 
 const installed = Symbol.for('dsh-ntr-skill-mcp-bridge.owner')
@@ -61,7 +64,7 @@ export function attach(ctx, peers, broker, config = {}) {
     const session = agent?.session
     return !!session?.header?.id && session.header.origin !== 'subagent' && sessionAgentPreset(session) === 'acp'
   }
-  const detachComposerOverrides = attachComposerOverrides(ctx, ctx.get('skillMcpManager'), isNtrChat)
+  const composer = attachComposerOverrides(ctx, ctx.get('skillMcpManager'), isNtrChat, store)
   let disposed = false
 
   function route(id, scope) {
@@ -101,13 +104,13 @@ export function attach(ctx, peers, broker, config = {}) {
   }
 
   const detachNative = config.nativeSkills !== false && config.skills !== false
-    ? attachNative(ctx, peers, def => enabled(def) && accessFor(def).skills, config) : undefined
+    ? attachNative(ctx, peers, def => enabled(def) && accessFor(def).skills, config, composer.choices) : undefined
   bridge[installed] = true
   bridge.mcpServersForSession = servers
   registry.bridgeFor = route
   return () => {
     disposed = true
-    detachComposerOverrides()
+    composer.detach()
     detachNative?.()
     if (bridge.mcpServersForSession === servers) bridge.mcpServersForSession = originalServers
     if (registry.bridgeFor === route) registry.bridgeFor = originalRoute
